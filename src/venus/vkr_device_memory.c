@@ -22,6 +22,11 @@
 #include "vkr_device_memory_gen.h"
 #include "vkr_physical_device.h"
 
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#include <dlfcn.h>
+#endif
+
 struct vkr_blob_mem_info {
    VkImportMemoryFdInfoKHR fd;
    void *gbm_bo;
@@ -31,6 +36,11 @@ struct vkr_blob_mem_info {
    struct vkr_shm *shm;
 
    VkExportMemoryAllocateInfo export;
+
+#ifdef __ANDROID__
+   VkImportAndroidHardwareBufferInfoANDROID ahb_import;
+#endif
+   struct AHardwareBuffer *ahb;
 
    uint32_t valid_fd_types;
 };
@@ -549,6 +559,82 @@ vkr_fix_export_info(struct vkr_device *dev,
    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
+#ifdef __ANDROID__
+/* Mappable memory on Android drivers that can't export a mappable fd (no dma-buf export,
+ * opaque fds not mappable): back it with a BLOB AHardwareBuffer, whose dma-buf the client maps.
+ */
+static VkResult
+vkr_fix_alloc_info_with_ahb_import(struct vkr_device *dev,
+                                   VkMemoryAllocateInfo *alloc_info,
+                                   struct vkr_blob_mem_info *local_info)
+{
+   const struct vkr_physical_device *physical_dev = dev->physical_device;
+   if (!dev->GetAndroidHardwareBufferPropertiesANDROID)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   const AHardwareBuffer_Desc desc = {
+      .width = (uint32_t)align(alloc_info->allocationSize, getpagesize()),
+      .height = 1,
+      .layers = 1,
+      .format = AHARDWAREBUFFER_FORMAT_BLOB,
+      .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+               AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER,
+   };
+   struct AHardwareBuffer *ahb = NULL;
+   if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb) {
+      vkr_log("ahb allocate failed (size %llu)", (unsigned long long)desc.width);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   VkAndroidHardwareBufferPropertiesANDROID props = {
+      .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
+   };
+   VkResult result = dev->GetAndroidHardwareBufferPropertiesANDROID(dev->base.handle.device,
+                                                                    ahb, &props);
+   if (result != VK_SUCCESS) {
+      AHardwareBuffer_release(ahb);
+      return result;
+   }
+
+   vkr_physical_device_mem_type_spoof(physical_dev, &props.memoryTypeBits);
+   alloc_info->memoryTypeIndex = vkr_select_mem_type_index(
+      physical_dev, props.memoryTypeBits, alloc_info->memoryTypeIndex,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+   alloc_info->allocationSize = props.allocationSize;
+
+   vkr_sanitize_forced_import_info(alloc_info);
+   local_info->ahb = ahb;
+   local_info->ahb_import = (VkImportAndroidHardwareBufferInfoANDROID){
+      .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
+      .pNext = alloc_info->pNext,
+      .buffer = ahb,
+   };
+   alloc_info->pNext = &local_info->ahb_import;
+   local_info->valid_fd_types = 1 << VIRGL_RESOURCE_FD_DMABUF;
+   return VK_SUCCESS;
+}
+
+/* the dma-buf behind an AHardwareBuffer (its native handle's first fd), duplicated */
+static int
+vkr_ahb_dup_dmabuf(const struct AHardwareBuffer *ahb)
+{
+   typedef const struct { int version, numFds, numInts, data[]; } *handle_t;
+   static handle_t (*get_native_handle)(const struct AHardwareBuffer *);
+   if (!get_native_handle) {
+      void *lib = dlopen("libnativewindow.so", RTLD_NOW);
+      if (lib)
+         get_native_handle = (handle_t(*)(const struct AHardwareBuffer *))dlsym(
+            lib, "AHardwareBuffer_getNativeHandle");
+   }
+   if (!get_native_handle)
+      return -1;
+   handle_t handle = get_native_handle(ahb);
+   if (!handle || handle->numFds < 1)
+      return -1;
+   return os_dupfd_cloexec(handle->data[0]);
+}
+#endif
+
 static VkResult
 vkr_fix_mappable_info(struct vkr_device *dev,
                       VkMemoryAllocateInfo *alloc_info,
@@ -578,6 +664,12 @@ vkr_fix_mappable_info(struct vkr_device *dev,
 
    if (use_host_ptr_import)
       return vkr_fix_alloc_info_with_host_ptr_import(dev, alloc_info, local_info);
+
+#ifdef __ANDROID__
+   if (physical_dev->ANDROID_external_memory_android_hardware_buffer &&
+       !physical_dev->is_dma_buf_fd_export_supported)
+      return vkr_fix_alloc_info_with_ahb_import(dev, alloc_info, local_info);
+#endif
 
    if (support_export) {
       VkExternalMemoryHandleTypeFlagBits handle_type;
@@ -696,6 +788,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
       if (blob_info.udmabuf_fd >= 0)
          close(blob_info.udmabuf_fd);
       vkr_shm_destroy(blob_info.shm);
+#ifdef __ANDROID__
+      if (blob_info.ahb)
+         AHardwareBuffer_release(blob_info.ahb);
+#endif
       return;
    }
 
@@ -706,6 +802,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    mem->udmabuf_fd = blob_info.udmabuf_fd;
    mem->gbm_bo = blob_info.gbm_bo;
    mem->shm = blob_info.shm;
+   mem->ahb = blob_info.ahb;
    mem->allocation_size = alloc_info->allocationSize;
    mem->memory_type_index = alloc_info->memoryTypeIndex;
 }
@@ -862,6 +959,10 @@ vkr_device_memory_release(struct vkr_device_memory *mem)
       vkr_gbm_bo_destroy(mem->gbm_bo);
    if (mem->udmabuf_fd >= 0)
       close(mem->udmabuf_fd);
+#ifdef __ANDROID__
+   if (mem->ahb)
+      AHardwareBuffer_release(mem->ahb);
+#endif
 }
 
 bool
@@ -954,6 +1055,15 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
    }
 
    int fd;
+#ifdef __ANDROID__
+   if (mem->ahb) {
+      fd = vkr_ahb_dup_dmabuf(mem->ahb);
+      if (fd < 0) {
+         vkr_log("mem ahb dma-buf export failed");
+         return false;
+      }
+   } else
+#endif
    if (mem->udmabuf_fd >= 0) {
       fd = os_dupfd_cloexec(mem->udmabuf_fd);
       if (fd < 0) {

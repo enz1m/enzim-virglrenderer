@@ -29,6 +29,7 @@ struct vkr_physical_device {
    bool KHR_external_semaphore_fd;
 
    bool EXT_external_memory_host;
+   bool ANDROID_external_memory_android_hardware_buffer;
 
    VkPhysicalDeviceMemoryProperties memory_properties;
    bool mem_type_spoof;
