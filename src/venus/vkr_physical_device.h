@@ -39,6 +39,10 @@ struct vkr_physical_device {
    bool is_opaque_fd_export_supported;
    void *gbm_device;
    int udmabuf_dev_fd;
+   /* mappable memory is backed by AHardwareBuffers (vkr_device_memory.c) */
+   bool ahb_mappable;
+   uint32_t host_visible_type_bits;
+   uint32_t cached_type_bits;
 
    VkQueueFamilyProperties *queue_family_properties;
    uint32_t queue_family_property_count;
@@ -60,6 +64,19 @@ vkr_physical_device_mem_type_spoof(const struct vkr_physical_device *physical_de
 {
    if (physical_dev->mem_type_spoof)
       *mem_type_bits = (*mem_type_bits << 1) | (*mem_type_bits & 1u);
+}
+
+/* memoryTypeBits of a buffer or image */
+static inline void
+vkr_physical_device_resource_mem_type_bits(const struct vkr_physical_device *physical_dev,
+                                           uint32_t *mem_type_bits)
+{
+   vkr_physical_device_mem_type_spoof(physical_dev, mem_type_bits);
+   /* Mappable memory of any host-visible type is an imported AHardwareBuffer, so a
+    * resource that can use one host-visible type can use the cached ones too.
+    */
+   if (physical_dev->ahb_mappable && (*mem_type_bits & physical_dev->host_visible_type_bits))
+      *mem_type_bits |= physical_dev->cached_type_bits;
 }
 
 #endif /* VKR_PHYSICAL_DEVICE_H */

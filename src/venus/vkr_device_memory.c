@@ -572,27 +572,40 @@ vkr_fix_alloc_info_with_ahb_import(struct vkr_device *dev,
    if (!dev->GetAndroidHardwareBufferPropertiesANDROID)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   const AHardwareBuffer_Desc desc = {
+   /* Gralloc allocates GPU data buffers uncached (on Qualcomm at least): leave that usage out
+    * for cached memory, and fall back to it if the driver won't import such a buffer.
+    */
+   const bool cached = physical_dev->memory_properties.memoryTypes[alloc_info->memoryTypeIndex]
+                          .propertyFlags &
+                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+   AHardwareBuffer_Desc desc = {
       .width = (uint32_t)align(alloc_info->allocationSize, getpagesize()),
       .height = 1,
       .layers = 1,
       .format = AHARDWAREBUFFER_FORMAT_BLOB,
-      .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
-               AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER,
+      .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
    };
    struct AHardwareBuffer *ahb = NULL;
-   if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb) {
-      vkr_log("ahb allocate failed (size %llu)", (unsigned long long)desc.width);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   }
-
    VkAndroidHardwareBufferPropertiesANDROID props = {
       .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
    };
-   VkResult result = dev->GetAndroidHardwareBufferPropertiesANDROID(dev->base.handle.device,
-                                                                    ahb, &props);
-   if (result != VK_SUCCESS) {
-      AHardwareBuffer_release(ahb);
+   VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   for (int attempt = cached ? 0 : 1; attempt < 2 && result != VK_SUCCESS; attempt++) {
+      if (attempt == 1)
+         desc.usage |= AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+      if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb) {
+         ahb = NULL;
+         continue;
+      }
+      result = dev->GetAndroidHardwareBufferPropertiesANDROID(dev->base.handle.device, ahb,
+                                                              &props);
+      if (result != VK_SUCCESS) {
+         AHardwareBuffer_release(ahb);
+         ahb = NULL;
+      }
+   }
+   if (!ahb) {
+      vkr_log("ahb allocate failed (size %llu)", (unsigned long long)desc.width);
       return result;
    }
 
@@ -666,8 +679,7 @@ vkr_fix_mappable_info(struct vkr_device *dev,
       return vkr_fix_alloc_info_with_host_ptr_import(dev, alloc_info, local_info);
 
 #ifdef __ANDROID__
-   if (physical_dev->ANDROID_external_memory_android_hardware_buffer &&
-       !physical_dev->is_dma_buf_fd_export_supported)
+   if (physical_dev->ahb_mappable)
       return vkr_fix_alloc_info_with_ahb_import(dev, alloc_info, local_info);
 #endif
 

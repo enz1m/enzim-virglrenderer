@@ -298,6 +298,34 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
       if (!physical_dev->EXT_external_memory_host)
          vkr_log("missing VK_EXT_external_memory_host for host ptr import!");
    }
+
+#ifdef __ANDROID__
+   const bool support_export = physical_dev->is_dma_buf_fd_export_supported ||
+                               physical_dev->is_opaque_fd_export_supported;
+   const bool use_host_ptr_import =
+      physical_dev->EXT_external_memory_host && (!support_export || VKR_DEBUG(HOST_PTR));
+   physical_dev->ahb_mappable = physical_dev->ANDROID_external_memory_android_hardware_buffer &&
+                                !physical_dev->is_dma_buf_fd_export_supported &&
+                                physical_dev->udmabuf_dev_fd < 0 && !physical_dev->gbm_device &&
+                                !use_host_ptr_import;
+#endif
+   if (physical_dev->ahb_mappable) {
+      /* The device doesn't snoop CPU caches through an imported AHardwareBuffer: coherent
+       * memory is uncached, non-coherent HOST_CACHED memory cached (the client cleans and
+       * invalidates on flush and invalidate; Mesa's Venus driver hides incoherent memory
+       * types unless its renderer does that).
+       */
+      VkPhysicalDeviceMemoryProperties *p = &physical_dev->memory_properties;
+      for (uint32_t i = 0; i < p->memoryTypeCount; i++) {
+         VkMemoryPropertyFlags *flags = &p->memoryTypes[i].propertyFlags;
+         if (*flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+            *flags &= ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+         if (*flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            physical_dev->host_visible_type_bits |= 1u << i;
+         if (*flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+            physical_dev->cached_type_bits |= 1u << i;
+      }
+   }
 }
 
 static void
