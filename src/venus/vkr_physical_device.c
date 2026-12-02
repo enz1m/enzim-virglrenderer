@@ -470,6 +470,15 @@ vkr_physical_device_init_queue_family_properties(struct vkr_physical_device *phy
 
    physical_dev->queue_family_property_count = count;
    physical_dev->queue_family_properties = props;
+
+   /* Qualcomm's driver allocates GPU memory on every vkCmdCopyImage, its blit path doesn't
+    * (blits need graphics queues: every queue family must have them)
+    */
+   physical_dev->copy_image_as_blit = physical_dev->properties.vendorID == 0x5143;
+   for (uint32_t i = 0; i < count; i++) {
+      if (!(props[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+         physical_dev->copy_image_as_blit = false;
+   }
 }
 
 static void

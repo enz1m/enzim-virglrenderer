@@ -6,6 +6,7 @@
 #include "vkr_command_buffer.h"
 
 #include "vkr_command_buffer_gen.h"
+#include "vkr_image.h"
 
 #ifdef __clang__
 #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
@@ -304,6 +305,34 @@ static void
 vkr_dispatch_vkCmdCopyImage(UNUSED struct vn_dispatch_context *dispatch,
                             struct vn_command_vkCmdCopyImage *args)
 {
+   const struct vkr_image *src = vkr_image_from_handle(args->srcImage);
+   const struct vkr_image *dst = vkr_image_from_handle(args->dstImage);
+   VkImageBlit blits[8];
+   bool as_blit = src && dst && src->blit_copy && dst->blit_copy &&
+                  src->format == dst->format && args->regionCount <= ARRAY_SIZE(blits);
+   for (uint32_t i = 0; as_blit && i < args->regionCount; i++) {
+      const VkImageCopy *r = &args->pRegions[i];
+      const VkOffset3D size = { (int32_t)r->extent.width, (int32_t)r->extent.height,
+                                (int32_t)r->extent.depth };
+      blits[i] = (VkImageBlit){
+         .srcSubresource = r->srcSubresource,
+         .srcOffsets = { r->srcOffset, { r->srcOffset.x + size.x, r->srcOffset.y + size.y,
+                                         r->srcOffset.z + size.z } },
+         .dstSubresource = r->dstSubresource,
+         .dstOffsets = { r->dstOffset, { r->dstOffset.x + size.x, r->dstOffset.y + size.y,
+                                         r->dstOffset.z + size.z } },
+      };
+   }
+   if (as_blit) {
+      /* same format, same size, nearest: the same texels as a copy */
+      struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+      vn_replace_vkCmdCopyImage_args_handle(args);
+      cmd->device->proc_table.CmdBlitImage(args->commandBuffer, args->srcImage,
+                                           args->srcImageLayout, args->dstImage,
+                                           args->dstImageLayout, args->regionCount, blits,
+                                           VK_FILTER_NEAREST);
+      return;
+   }
    VKR_CMD_CALL(CmdCopyImage, args, args->srcImage, args->srcImageLayout, args->dstImage,
                 args->dstImageLayout, args->regionCount, args->pRegions);
 }

@@ -41,6 +41,8 @@ struct vkr_physical_device {
    int udmabuf_dev_fd;
    /* mappable memory is backed by AHardwareBuffers (vkr_device_memory.c) */
    bool ahb_mappable;
+   /* vkCmdCopyImage between images of one format goes through vkCmdBlitImage */
+   bool copy_image_as_blit;
    uint32_t host_visible_type_bits;
    uint32_t cached_type_bits;
 

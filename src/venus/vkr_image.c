@@ -31,7 +31,25 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
     * situation because the app does not consider the memory external.
     */
 
-   vkr_image_create_and_add(dispatch->data, args);
+   struct vkr_device *dev = vkr_device_from_handle(args->device);
+   const VkImageCreateInfo info = *args->pCreateInfo;
+   struct vkr_image *image = vkr_image_create_and_add(dispatch->data, args);
+   if (!image || !dev->physical_device->copy_image_as_blit)
+      return;
+
+   image->format = info.format;
+   const bool depth_stencil =
+      info.format >= VK_FORMAT_D16_UNORM && info.format <= VK_FORMAT_D32_SFLOAT_S8_UINT;
+   if (info.samples == VK_SAMPLE_COUNT_1_BIT && !depth_stencil &&
+       info.tiling == VK_IMAGE_TILING_OPTIMAL) {
+      struct vkr_physical_device *physical_dev = dev->physical_device;
+      VkFormatProperties props;
+      physical_dev->proc_table.GetPhysicalDeviceFormatProperties(
+         physical_dev->base.handle.physical_device, info.format, &props);
+      const VkFormatFeatureFlags blit =
+         VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+      image->blit_copy = (props.optimalTilingFeatures & blit) == blit;
+   }
 }
 
 static void

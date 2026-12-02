@@ -10,6 +10,10 @@
 
 struct vkr_image {
    struct vkr_object base;
+
+   VkFormat format;
+   /* single-sample color, the format can be blitted from and to (see vkCmdCopyImage) */
+   bool blit_copy;
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
 
